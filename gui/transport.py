@@ -1,11 +1,10 @@
 import socket
-import struct
-import protocol
+
 from abc import ABC, abstractmethod
 
 class TransportIf(ABC):
     @abstractmethod
-    def send(self, data: bytes, seq):
+    def send(self, data: bytes):
         pass 
 
     @abstractmethod
@@ -27,11 +26,17 @@ class TransportUDP(TransportIf):
         self.sock.bind((self.rx_ip, self.udp_port))
         self.sock.setblocking(False)
 
-    def send(self, data: bytes, seq):
-        packet = protocol.build_packet(protocol.COMMAND, seq, )
-
+    def send(self, data: bytes):
+        self.sock.sendto(data, (self.tx_ip, self.udp_port))
 
     def receive(self):
+        try:
+            raw_data, addr = self.sock.recvfrom(4096)
+            return raw_data
+        except BlockingIOError:
+            return None
 
     def close(self):
+        self.sock.close()
+
         

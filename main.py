@@ -8,7 +8,8 @@ import pyqtgraph.exporters
 from PyQt6 import QtCore, QtWidgets
 from scipy.signal import medfilt
 
-from gui import storage, plot, controls
+from gui import plot_func, storage, controls
+from gui.transport import TransportUDP
 import protocol
 
 # =========================
@@ -31,26 +32,9 @@ COLOR_LEVEL_MAX = 2000
 # DATA INIT
 # =========================
 data = np.zeros((NUM_SAMPLES, MAX_COLS), dtype=np.uint16)
-
-# =========================
-# HELPER FUNCTIONS
-# =========================
-
-
-
-def send_cmd(cmd_id):
-    global SEQ
-    pkt = struct.pack(protocol.HEADER_FMT, protocol.COMMAND, cmd_id, SEQ, 0)
-    print(f"[TX] Sending CMD: {cmd_id} | SEQ: {SEQ}")
-    SEQ = (SEQ + 1) & 0xFFFF
-    sock.sendto(pkt, (TX_IP, UDP_PORT))
-    
-    if cmd_id == protocol.CMD_HELLO:
-        controls.set_status_connected("connecting")
-
-
-
-
+seq = 0
+transport = TransportUDP(TX_IP, RX_IP, UDP_PORT)
+rx = protocol.Reassembler()
 # =========================
 # UPDATE LOOP
 # =========================
@@ -62,78 +46,72 @@ def update():
     colorHI = slider_rangeH.value()
     gain = slider_tvg.value() / 10.0
 
-    try:
-        while True:
-            raw_data, addr = sock.recvfrom(4096)
-            pkt = parse_packet(raw_data)
-            if not pkt: continue
+    while True:
+        raw_data = transport.receive()
 
-            ptype, pid, payload = pkt
-            pname = PKT_NAMES.get(ptype, f"UNKNOWN({ptype})")
-            print(f"[RX] {pname:<7} | ID: {pid:<3} | Len: {len(payload)}")
+        if raw_data is None:
+            break
 
-            if ptype == PKT_ACK:
-                if pid == CMD_RDY:
-                    controls.set_status_connected("connected", status_led, btn_connect)
+        payload = rx.add_fragment(raw_data)
 
-            if ptype == PKT_SENSOR:
-                if len(payload) == 10:
-                    press, temp_air, hum, pH, temp_w = struct.unpack("<5H", payload)
-                    sensor_press.setText(f"Pressure: {press/10:.1f} hPa")
-                    sensor_temp_air.setText(f"Air Temperature: {temp_air/10:.1f} °C")
-                    sensor_hum.setText(f"Humidity: {hum/10:.1f} %")
-                    sensor_pH.setText(f"Water pH: {pH/10:.1f}")
-                    sensor_temp_w.setText(f"Water Temperature: {temp_w/10:.1f} °C")
-            elif ptype == PKT_GPS:
-                if len(payload) == 6:
-                    lat, lon, alt = struct.unpack("<3H", payload)
-                    print(lat, lon, alt)
-            elif ptype == PKT_SONAR:
-                num_samples_in = len(payload) // 2
-                if num_samples_in != NUM_SAMPLES:
-                    continue
+        if payload is False:
+            print("[RX] Invalid fragment")
+            continue
+        if payload is None:
+            continue
 
-                samples = struct.unpack(f"<{num_samples_in}H", payload)
-                frame = np.array(samples, dtype=np.float32)
+        pname = protocol.PKT_NAMES.get(rx.ptype, f"UNKNOWN({rx.ptype})")
+        print(f"[RX] {pname:<7} | Len: {len(payload)}")
 
-                frame = plot.apply_tvg(frame, gain)
-                if med_flt_but.isChecked():
-                    frame = medfilt(frame, kernel_size=3)
+        # if pname == PKT_ACK:
+        #     if pid == CMD_RDY:
+        #         controls.set_status_connected("connected", status_led, btn_connect)
 
-                cut_th = slider_cut.value()
-                frame[frame < cut_th] = 0
+        if rx.ptype == protocol.TELEMETRY:
+            press, temp_air, hum, pH, temp_w = struct.unpack("<5H", payload)
+            sensor_press.setText(f"Pressure: {press/10:.1f} hPa")
+            sensor_temp_air.setText(f"Air Temperature: {temp_air/10:.1f} °C")
+            sensor_hum.setText(f"Humidity: {hum/10:.1f} %")
+            sensor_pH.setText(f"Water pH: {pH/10:.1f}")
+            sensor_temp_w.setText(f"Water Temperature: {temp_w/10:.1f} °C")
+        elif rx.ptype == protocol.GPS:
+                lat, lon, alt = struct.unpack("<3H", payload)
+                print(lat, lon, alt)
+        elif rx.ptype == protocol.SONAR:
+            num_samples_in = len(payload) // 2
+            
+            samples = struct.unpack(f"<{num_samples_in}H", payload)
+            frame = np.array(samples, dtype=np.float32)
 
-                data = np.roll(data, -1, axis=1)
-                data[:, -1] = frame.astype(np.uint16)
+            frame = plot_func.apply_tvg(frame, gain)
+            if med_flt_but.isChecked():
+                frame = medfilt(frame, kernel_size=3)
 
-                img.setLevels([colorLO, colorHI])
+            cut_th = slider_cut.value()
+            frame[frame < cut_th] = 0
 
-                view_data = data[:visible_samples, :]
-                img.setImage(view_data, autoLevels=False)
+            data = np.roll(data, -1, axis=1)
+            data[:, -1] = frame.astype(np.uint16)
 
-                img.setRect(QtCore.QRectF(0, 0, MAX_COLS, visible_samples))
+            img.setLevels([colorLO, colorHI])
+
+            view_data = data[:visible_samples, :]
+            img.setImage(view_data, autoLevels=False)
+
+            img.setRect(QtCore.QRectF(0, 0, MAX_COLS, visible_samples))
                 
-                plot.update_marker_label(marker, label, SAMPLE_RESOLUTION, MAX_COLS)
+            plot_func.update_marker_label(marker, label, SAMPLE_RESOLUTION, MAX_COLS)
 
-    except BlockingIOError:
-        pass
+    
 
 
 def close_event():
-    csvfile.close()
-    send_cmd(4)
-    sock.close()
+    #csvfile.close()
+    pkt = protocol.build_packet(protocol.COMMAND, 0, 0, 1, 1, protocol.CMD_REINITIALIZE)
+    transport.send(pkt)
+    transport.close()
     print("Application closed.")
 
-# =========================
-# UDP & FILE SETUP
-# =========================
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind((RX_IP, UDP_PORT))
-sock.setblocking(False)
-
-csvfile = open(storage.csv_filename(), "w", newline="")
-writer = csv.writer(csvfile)
 
 # =========================
 # UI SETUP (PyQt6)
@@ -164,7 +142,7 @@ marker = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen('r', width=1))
 label = pg.TextItem(color='r', anchor=(1, 1))
 plot.addItem(marker)
 plot.addItem(label)
-marker.sigPositionChanged.connect(plot.update_marker_label)
+marker.sigPositionChanged.connect(plot_func.update_marker_label)
 
 # Sidebar UI
 sidebar = QtWidgets.QVBoxLayout()
@@ -182,7 +160,7 @@ status_led = QtWidgets.QLabel()
 status_led.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
 btn_connect = QtWidgets.QPushButton("CONNECT")
-btn_connect.clicked.connect(lambda: send_cmd(CMD_RDY))
+btn_connect.clicked.connect(lambda: transport.send(protocol.CMD_HELLO))
 
 controls.set_status_connected("disconnected")
 
@@ -193,17 +171,17 @@ sensor_pH  = QtWidgets.QLabel("Water pH: ---")
 sensor_temp_w =  QtWidgets.QLabel("Water Temperature: ---")
 
 btn_save = QtWidgets.QPushButton("Save PNG")
-btn_save.clicked.connect(lambda: storage.save_image(plot))
+btn_save.clicked.connect(lambda: storage.save_image(plot_func))
 
 med_flt_but = QtWidgets.QPushButton("Median Filter")
 med_flt_but.setCheckable(True)
 
 # Control Buttons
 btn_grid = QtWidgets.QGridLayout()
-cmds = [("SENSOR", CMD_SENSOR), ("START", CMD_US), ("STOP", CMD_STOP)]
+cmds = [("TELEMETRY", protocol.CMD_REQUEST_TELEMETRY), ("START_SONAR", protocol.CMD_START_SONAR), ("STOP_SONAR", protocol.CMD_STOP_SONAR)]
 for i, (name, cid) in enumerate(cmds):
     b = QtWidgets.QPushButton(name)
-    b.clicked.connect(lambda ch, x=cid: send_cmd(x))
+    b.clicked.connect(lambda ch, x=cid: transport.send(x))
     btn_grid.addWidget(b, i//3, i%3)
 
 sidebar.addLayout(sliders_h)
